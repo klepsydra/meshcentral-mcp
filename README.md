@@ -112,4 +112,6 @@ MeshCentral plugins (including your own) are reachable through three tools:
 - `mesh_plugin_action` sends the generic `{action:'plugin', plugin, pluginaction, ...}` message that plugin UIs use; pass `device` to route it to an agent.
 - `mesh_plugin_http` calls a plugin's admin endpoint `/pluginadmin.ashx?pin=<plugin>` (GET or POST JSON), which is where HTTP-style plugin APIs live.
 
+Fleetgrep users also get `fleetgrep_nodes`, `fleetgrep_settings`, `fleetgrep_set_enabled`, `fleetgrep_search`, `fleetgrep_jobs`, `fleetgrep_job` and `fleetgrep_delete_job`, which wrap that plugin's admin API.
+
 Plugin calls need a login key (not a password) and `MESH_MCP_ALLOW_PLUGINS=1` (also enabled by `MESH_MCP_ALLOW_ALL=1`), because a plugin can do anything it was written to do.

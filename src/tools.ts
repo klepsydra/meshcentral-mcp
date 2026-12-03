@@ -298,4 +298,53 @@ export function registerTools(server: McpServer, deps: Deps): void {
       return text(clip(`HTTP ${r.status}\n${r.body}`), r.status >= 400);
     }),
   );
+
+  // ---- fleetgrep shortcuts (https://github.com/klepsydra/meshcentral-mcp: wraps the fleetgrep plugin's admin API) ----
+  const fg = async (method: "GET" | "POST", api: string, extra: Record<string, string> = {}, body?: unknown) => {
+    requireFlag(policy.allowPlugins, "MESH_MCP_ALLOW_PLUGINS", "Fleetgrep");
+    const qs = new URLSearchParams({ pin: "fleetgrep", api, ...extra });
+    audit(`fleetgrep_${api}`, undefined, { method });
+    const init = method === "POST"
+      ? { method, body: new URLSearchParams({ payload: JSON.stringify(body ?? {}) }).toString(), contentType: "application/x-www-form-urlencoded" }
+      : {};
+    const r = await needPlugin().http(`/pluginadmin.ashx?${qs}`, init);
+    return text(clip(`HTTP ${r.status}\n${r.body}`), r.status >= 400);
+  };
+  const ro = { readOnlyHint: true, openWorldHint: true };
+
+  server.registerTool("fleetgrep_nodes", { description: "Fleetgrep: list the nodes the fleet-wide search can reach. Needs MESH_MCP_ALLOW_PLUGINS=1.", inputSchema: {}, annotations: ro }, wrap(async () => fg("GET", "nodes")));
+  server.registerTool("fleetgrep_settings", { description: "Fleetgrep: show which nodes are enabled for searching.", inputSchema: {}, annotations: ro }, wrap(async () => fg("GET", "settings")));
+  server.registerTool("fleetgrep_jobs", { description: "Fleetgrep: list recent search jobs.", inputSchema: {}, annotations: ro }, wrap(async () => fg("GET", "jobs")));
+  server.registerTool(
+    "fleetgrep_job",
+    { description: "Fleetgrep: status and results of one search job.", inputSchema: { id: z.string().regex(/^[A-Za-z0-9_-]+$/) }, annotations: ro },
+    wrap(async (a: { id: string }) => fg("GET", "job", { id: a.id })),
+  );
+  server.registerTool(
+    "fleetgrep_set_enabled",
+    { description: "Fleetgrep: choose which nodes are searched by default (replaces the enabled list).", inputSchema: { enabled: z.array(z.string()) }, annotations: { destructiveHint: true } },
+    wrap(async (a: { enabled: string[] }) => fg("POST", "settings", {}, { enabled: a.enabled })),
+  );
+  server.registerTool(
+    "fleetgrep_search",
+    {
+      description: "Fleetgrep: start a fleet-wide text/regex search over files matching globs on the enabled (or given) nodes. Returns a job to poll with fleetgrep_job. reveal=true shows matched text in results (may expose secrets).",
+      inputSchema: {
+        query: z.string().min(1).max(500),
+        globs: z.array(z.string()).optional().describe("File globs, e.g. ['/var/log/*.log']"),
+        hosts: z.array(z.string()).optional().describe("Node names; default: the enabled nodes"),
+        regex: z.boolean().optional(),
+        icase: z.boolean().optional(),
+        reveal: z.boolean().optional(),
+      },
+      annotations: { openWorldHint: true },
+    },
+    wrap(async (a: { query: string; globs?: string[]; hosts?: string[]; regex?: boolean; icase?: boolean; reveal?: boolean }) =>
+      fg("POST", "start", {}, { query: a.query, globs: a.globs ?? [], hosts: a.hosts, regex: !!a.regex, icase: !!a.icase, reveal: !!a.reveal })),
+  );
+  server.registerTool(
+    "fleetgrep_delete_job",
+    { description: "Fleetgrep: delete a finished search job.", inputSchema: { id: z.string().regex(/^[A-Za-z0-9_-]+$/) }, annotations: { destructiveHint: true } },
+    wrap(async (a: { id: string }) => fg("POST", "delete", {}, { id: a.id })),
+  );
 }

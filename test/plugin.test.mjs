@@ -55,6 +55,22 @@ test("payload_field posts a form with the JSON text", async () => {
   assert.equal(new URLSearchParams(httpCalls[0][1].body).get("payload"), '{"globs":"*.log"}');
 });
 
+test("fleetgrep shortcuts hit the right api names and need the flag", async () => {
+  const off = await connect({});
+  assert.equal((await off.call("fleetgrep_nodes", {})).isError, true);
+  const { call, httpCalls } = await connect({ MESH_MCP_ALLOW_PLUGINS: "1" });
+  await call("fleetgrep_nodes", {});
+  await call("fleetgrep_job", { id: "abc" });
+  await call("fleetgrep_search", { query: "needle", globs: ["/tmp/*.log"], regex: true });
+  await call("fleetgrep_delete_job", { id: "abc" });
+  assert.equal(httpCalls[0][0], "/pluginadmin.ashx?pin=fleetgrep&api=nodes");
+  assert.equal(httpCalls[1][0], "/pluginadmin.ashx?pin=fleetgrep&api=job&id=abc");
+  assert.equal(httpCalls[2][0], "/pluginadmin.ashx?pin=fleetgrep&api=start");
+  const sent = JSON.parse(new URLSearchParams(httpCalls[2][1].body).get("payload"));
+  assert.deepEqual([sent.query, sent.regex, sent.globs[0]], ["needle", true, "/tmp/*.log"]);
+  assert.equal(httpCalls[3][0], "/pluginadmin.ashx?pin=fleetgrep&api=delete");
+});
+
 test("cookie matches MeshCentral's format (decodes with the same key)", () => {
   const keyHex = "ab".repeat(80);
   const c = encodeCookie({ u: "user//me", a: 3 }, keyHex).replace(/@/g, "+").replace(/\$/g, "/");
