@@ -5,6 +5,7 @@ import type { Exec } from "./meshctrl.js";
 import { Policy, PolicyError, deviceAllowed, requireFlag } from "./policy.js";
 
 const MAX_OUT = 20_000;
+const SHORT_REPLY_MS = 20_000;
 
 export interface Deps {
   exec: Exec;
@@ -155,8 +156,13 @@ export function registerTools(server: McpServer, deps: Deps): void {
       if (dev.platform === "other") throw new Error(`Unknown OS "${dev.os}" for ${dev.name}; use mesh_run_command with the right command instead.`);
       const { cmd } = rebootCommand(dev.platform, a.delay_seconds, a.message);
       audit("mesh_graceful_reboot", dev, { cmd });
-      const r = await exec(["RunCommand", "--id", dev.id, "--run", cmd, "--reply"], 60_000);
-      return text(`Reboot of ${dev.name} scheduled in ${a.delay_seconds}s.\n${clip(r.stdout.trim() || r.stderr.trim())}`);
+      // `shutdown` prints nothing on success, so do not wait for a reply for long.
+      const r = await exec(["RunCommand", "--id", dev.id, "--run", cmd, "--reply"], SHORT_REPLY_MS);
+      const out = r.stdout.trim() || r.stderr.trim();
+      return text(
+        `Reboot of ${dev.name} requested, due in ${a.delay_seconds}s (command sent: ${cmd}).` +
+          (out ? `\nDevice said: ${clip(out)}` : r.timedOut ? "\nNo output within 20s, which is normal for shutdown; check the device afterwards." : ""),
+      );
     }),
   );
 
@@ -171,8 +177,8 @@ export function registerTools(server: McpServer, deps: Deps): void {
     wrap(async ({ device }: { device: string }) => {
       const dev = await guard(device, policy.allowPower, "MESH_MCP_ALLOW_POWER", "Cancelling a reboot");
       audit("mesh_cancel_reboot", dev);
-      const r = await exec(["RunCommand", "--id", dev.id, "--run", cancelCommand(dev.platform), "--reply"], 60_000);
-      return text(clip(r.stdout.trim() || r.stderr.trim() || "Cancel request sent."));
+      const r = await exec(["RunCommand", "--id", dev.id, "--run", cancelCommand(dev.platform), "--reply"], SHORT_REPLY_MS);
+      return text(clip(r.stdout.trim() || r.stderr.trim() || "Cancel request sent (no output is normal)."));
     }),
   );
 
