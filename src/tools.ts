@@ -279,15 +279,22 @@ export function registerTools(server: McpServer, deps: Deps): void {
         plugin: z.string().regex(/^[A-Za-z0-9_-]+$/),
         method: z.enum(["GET", "POST"]).optional(),
         query: z.record(z.string()).optional().describe("Extra query-string parameters"),
-        body: z.any().optional().describe("JSON body for POST"),
+        body: z.any().optional().describe("Body for POST (JSON)"),
+        payload_field: z.string().regex(/^[A-Za-z0-9_]+$/).optional().describe("Send the body as a form field of this name holding the JSON text (fleetgrep uses 'payload')"),
       },
       annotations: { destructiveHint: true, openWorldHint: true },
     },
-    wrap(async (a: { plugin: string; method?: "GET" | "POST"; query?: Record<string, string>; body?: unknown }) => {
+    wrap(async (a: { plugin: string; method?: "GET" | "POST"; query?: Record<string, string>; body?: unknown; payload_field?: string }) => {
       requireFlag(policy.allowPlugins, "MESH_MCP_ALLOW_PLUGINS", "Plugin actions");
       const qs = new URLSearchParams({ pin: a.plugin, ...(a.query ?? {}) });
       audit("mesh_plugin_http", undefined, { plugin: a.plugin, method: a.method ?? "GET" });
-      const r = await needPlugin().http(`/pluginadmin.ashx?${qs}`, a.method === "POST" ? { method: "POST", body: JSON.stringify(a.body ?? {}) } : {});
+      const r = await needPlugin().http(`/pluginadmin.ashx?${qs}`,
+        a.method === "POST"
+          ? a.payload_field
+            ? { method: "POST", body: new URLSearchParams({ [a.payload_field]: JSON.stringify(a.body ?? {}) }).toString(), contentType: "application/x-www-form-urlencoded" }
+            : { method: "POST", body: JSON.stringify(a.body ?? {}) }
+          : {},
+      );
       return text(clip(`HTTP ${r.status}\n${r.body}`), r.status >= 400);
     }),
   );

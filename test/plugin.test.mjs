@@ -48,6 +48,13 @@ test("plugin http goes to pluginadmin.ashx and list works without the flag", asy
   assert.equal(l.wsCalls[0][0].action, "plugins");
 });
 
+test("payload_field posts a form with the JSON text", async () => {
+  const { call, httpCalls } = await connect({ MESH_MCP_ALLOW_PLUGINS: "1" });
+  await call("mesh_plugin_http", { plugin: "fleetgrep", method: "POST", query: { api: "search" }, body: { globs: "*.log" }, payload_field: "payload" });
+  assert.equal(httpCalls[0][1].contentType, "application/x-www-form-urlencoded");
+  assert.equal(new URLSearchParams(httpCalls[0][1].body).get("payload"), '{"globs":"*.log"}');
+});
+
 test("cookie matches MeshCentral's format (decodes with the same key)", () => {
   const keyHex = "ab".repeat(80);
   const c = encodeCookie({ u: "user//me", a: 3 }, keyHex).replace(/@/g, "+").replace(/\$/g, "/");
