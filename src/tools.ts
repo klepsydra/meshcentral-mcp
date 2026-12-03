@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { Device, listDevices, resolveDevice } from "./devices.js";
 import type { Exec } from "./meshctrl.js";
+import type { PluginApi } from "./plugin.js";
 import { Policy, PolicyError, deviceAllowed, requireFlag } from "./policy.js";
 
 const MAX_OUT = 20_000;
@@ -10,6 +11,7 @@ const SHORT_REPLY_MS = 20_000;
 export interface Deps {
   exec: Exec;
   policy: Policy;
+  plugin?: PluginApi;
   audit?: (entry: Record<string, unknown>) => void;
 }
 
@@ -218,4 +220,75 @@ export function registerTools(server: McpServer, deps: Deps): void {
     );
   notify("DeviceMessage", "mesh_device_message", "Message box on device", "Show a message box to whoever is logged in on the device. Needs MESH_MCP_ALLOW_NOTIFY=1.");
   notify("DeviceToast", "mesh_device_toast", "Toast on device", "Show a toast notification on the device. Needs MESH_MCP_ALLOW_NOTIFY=1.");
+
+  // ---- plugins -------------------------------------------------------------
+  const needPlugin = (): PluginApi => {
+    if (!deps.plugin) throw new Error("Plugin support is not configured (needs a login key).");
+    return deps.plugin;
+  };
+
+  server.registerTool(
+    "mesh_list_plugins",
+    {
+      description: "List the plugins installed on the MeshCentral server (needs a full-admin account). Read-only.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    wrap(async () => {
+      const r = await needPlugin().wsCall({ action: "plugins" }, "updatePluginList");
+      return json(r.list ?? r.plugins ?? r);
+    }),
+  );
+
+  server.registerTool(
+    "mesh_plugin_action",
+    {
+      description:
+        "Call a plugin through MeshCentral's generic plugin channel ({action:'plugin', plugin, pluginaction, ...}), the same path a plugin's own web UI uses. Set node_id to route the call to that device's agent. Needs MESH_MCP_ALLOW_PLUGINS=1. Works with any plugin; see the plugin's docs for its pluginaction names.",
+      inputSchema: {
+        plugin: z.string().min(1).describe("Plugin short name, e.g. fleetgrep"),
+        pluginaction: z.string().min(1),
+        args: z.record(z.any()).optional().describe("Extra fields merged into the message"),
+        device: z.string().optional().describe("Route to this device's agent (name or id)"),
+        reply_action: z.string().optional().describe("Action name of the expected reply (default: the plugin's own name)"),
+        timeout_seconds: z.number().int().min(1).max(120).optional(),
+      },
+      annotations: { destructiveHint: true, openWorldHint: true },
+    },
+    wrap(async (a: { plugin: string; pluginaction: string; args?: Record<string, unknown>; device?: string; reply_action?: string; timeout_seconds?: number }) => {
+      requireFlag(policy.allowPlugins, "MESH_MCP_ALLOW_PLUGINS", "Plugin actions");
+      const msg: Record<string, unknown> = { ...(a.args ?? {}), action: "plugin", plugin: a.plugin, pluginaction: a.pluginaction };
+      let dev: Device | undefined;
+      if (a.device) {
+        dev = await guard(a.device, policy.allowPlugins, "MESH_MCP_ALLOW_PLUGINS", "Plugin actions");
+        msg.nodeid = dev.id;
+        msg.routeToNode = true;
+      }
+      audit("mesh_plugin_action", dev, { plugin: a.plugin, pluginaction: a.pluginaction });
+      const r = await needPlugin().wsCall(msg, a.reply_action ?? a.plugin, (a.timeout_seconds ?? 30) * 1000);
+      return text(clip(JSON.stringify(r, null, 2)));
+    }),
+  );
+
+  server.registerTool(
+    "mesh_plugin_http",
+    {
+      description:
+        "Call a plugin's admin web endpoint (/pluginadmin.ashx?pin=<plugin>) as the configured admin. GET reads the plugin's admin page/API, POST sends it a JSON body. Needs MESH_MCP_ALLOW_PLUGINS=1 (GET is read-only but still gated, because plugin pages can have side effects). Use for plugins like fleetgrep whose API lives on that endpoint.",
+      inputSchema: {
+        plugin: z.string().regex(/^[A-Za-z0-9_-]+$/),
+        method: z.enum(["GET", "POST"]).optional(),
+        query: z.record(z.string()).optional().describe("Extra query-string parameters"),
+        body: z.any().optional().describe("JSON body for POST"),
+      },
+      annotations: { destructiveHint: true, openWorldHint: true },
+    },
+    wrap(async (a: { plugin: string; method?: "GET" | "POST"; query?: Record<string, string>; body?: unknown }) => {
+      requireFlag(policy.allowPlugins, "MESH_MCP_ALLOW_PLUGINS", "Plugin actions");
+      const qs = new URLSearchParams({ pin: a.plugin, ...(a.query ?? {}) });
+      audit("mesh_plugin_http", undefined, { plugin: a.plugin, method: a.method ?? "GET" });
+      const r = await needPlugin().http(`/pluginadmin.ashx?${qs}`, a.method === "POST" ? { method: "POST", body: JSON.stringify(a.body ?? {}) } : {});
+      return text(clip(`HTTP ${r.status}\n${r.body}`), r.status >= 400);
+    }),
+  );
 }

@@ -4,6 +4,7 @@ export interface Policy {
   allowCommands: boolean; // run_command
   allowPower: boolean; // power + graceful reboot
   allowNotify: boolean; // message / toast shown to the logged-in user
+  allowPlugins: boolean; // plugin actions (can change anything the plugin can)
   allowlist: string[]; // device names / ids / globs that write tools may touch (empty = any)
 }
 
@@ -15,6 +16,7 @@ export function policyFromEnv(env: NodeJS.ProcessEnv = process.env): Policy {
     allowCommands: all || truthy(env.MESH_MCP_ALLOW_COMMANDS),
     allowPower: all || truthy(env.MESH_MCP_ALLOW_POWER),
     allowNotify: all || truthy(env.MESH_MCP_ALLOW_NOTIFY),
+    allowPlugins: all || truthy(env.MESH_MCP_ALLOW_PLUGINS),
     allowlist: (env.MESH_MCP_DEVICE_ALLOWLIST ?? "")
       .split(",")
       .map((s) => s.trim())

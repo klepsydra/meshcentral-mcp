@@ -2,7 +2,7 @@
 
 An [MCP](https://modelcontextprotocol.io) server for [MeshCentral](https://meshcentral.com), so Claude (or any MCP client) can list your machines, run commands, show messages and **gracefully reboot** them. It wraps MeshCentral's own `meshctrl` client.
 
-> Unofficial community project. Not affiliated with or endorsed by MeshCentral or Intel. Apache-2.0.
+> Unofficial community project. Not affiliated with or endorsed by MeshCentral or Intel. MIT.
 
 ## Safe by default
 
@@ -103,3 +103,13 @@ npm test     # builds, then runs the tests with a fake meshctrl (no server neede
 ```
 
 Ideas and contributions welcome, especially an HTTP transport for remote connectors, file upload/download, and a pure-WebSocket backend that drops the `meshctrl` subprocess.
+
+## Plugins
+
+MeshCentral plugins (including your own) are reachable through three tools:
+
+- `mesh_list_plugins` lists installed plugins (read-only, full-admin account).
+- `mesh_plugin_action` sends the generic `{action:'plugin', plugin, pluginaction, ...}` message that plugin UIs use; pass `device` to route it to an agent.
+- `mesh_plugin_http` calls a plugin's admin endpoint `/pluginadmin.ashx?pin=<plugin>` (GET or POST JSON), which is where HTTP-style plugin APIs live.
+
+Plugin calls need a login key (not a password) and `MESH_MCP_ALLOW_PLUGINS=1` (also enabled by `MESH_MCP_ALLOW_ALL=1`), because a plugin can do anything it was written to do.
