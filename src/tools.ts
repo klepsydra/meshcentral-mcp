@@ -1,0 +1,215 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { Device, listDevices, resolveDevice } from "./devices.js";
+import type { Exec } from "./meshctrl.js";
+import { Policy, PolicyError, deviceAllowed, requireFlag } from "./policy.js";
+
+const MAX_OUT = 20_000;
+
+export interface Deps {
+  exec: Exec;
+  policy: Policy;
+  audit?: (entry: Record<string, unknown>) => void;
+}
+
+const text = (t: string, isError = false) => ({ content: [{ type: "text" as const, text: t }], ...(isError ? { isError: true } : {}) });
+const json = (v: unknown) => text(JSON.stringify(v, null, 2));
+const clip = (s: string) => (s.length > MAX_OUT ? s.slice(0, MAX_OUT) + `\n…[truncated ${s.length - MAX_OUT} chars]` : s);
+
+/** Message text that ends up inside a shell command: allow only plain characters. */
+export function safeMessage(m: string): string {
+  return m.replace(/[^A-Za-z0-9 .,:?()_\-]/g, "").slice(0, 200);
+}
+
+/** The OS-appropriate graceful reboot / cancel commands (all inputs are validated numbers or sanitised text). */
+export function rebootCommand(platform: Device["platform"], delaySeconds: number, message: string): { cmd: string; powershell: boolean } {
+  const secs = Math.max(0, Math.min(3600, Math.floor(delaySeconds)));
+  const msg = safeMessage(message);
+  if (platform === "windows") return { cmd: `shutdown /r /t ${secs} /c "${msg}"`, powershell: false };
+  const mins = Math.max(0, Math.ceil(secs / 60));
+  return { cmd: `shutdown -r +${mins} "${msg}"`, powershell: false };
+}
+
+export function cancelCommand(platform: Device["platform"]): string {
+  return platform === "windows" ? "shutdown /a" : "shutdown -c";
+}
+
+export function registerTools(server: McpServer, deps: Deps): void {
+  const { exec, policy } = deps;
+  const audit = (tool: string, device: Device | undefined, extra: Record<string, unknown> = {}) =>
+    deps.audit?.({ ts: new Date().toISOString(), tool, device: device ? { id: device.id, name: device.name } : undefined, ...extra });
+
+  const guard = async (ref: string, flag: boolean, flagName: string, what: string, needOnline = true): Promise<Device> => {
+    requireFlag(flag, flagName, what);
+    const dev = await resolveDevice(exec, ref);
+    if (!deviceAllowed(policy, dev)) throw new PolicyError(`${dev.name} is not in MESH_MCP_DEVICE_ALLOWLIST.`);
+    if (needOnline && !dev.online) {
+      throw new Error(`${dev.name} is offline in MeshCentral (agent not connected), so the request cannot be delivered.`);
+    }
+    return dev;
+  };
+
+  const wrap = <A>(fn: (a: A) => Promise<ReturnType<typeof text>>) => async (a: A) => {
+    try {
+      return await fn(a);
+    } catch (e: any) {
+      return text(e?.message ?? String(e), true);
+    }
+  };
+
+  server.registerTool(
+    "mesh_server_info",
+    { title: "MeshCentral server info", description: "Version and settings of the connected MeshCentral server.", inputSchema: {}, annotations: { readOnlyHint: true } },
+    wrap(async () => {
+      const r = await exec(["ServerInfo", "--json"], 30_000);
+      return text(clip(r.stdout.trim() || r.stderr.trim()));
+    }),
+  );
+
+  server.registerTool(
+    "mesh_list_device_groups",
+    { title: "List device groups", description: "List MeshCentral device groups (meshes) the account can see.", inputSchema: {}, annotations: { readOnlyHint: true } },
+    wrap(async () => {
+      const r = await exec(["ListDeviceGroups", "--json"], 30_000);
+      return text(clip(r.stdout.trim() || r.stderr.trim()));
+    }),
+  );
+
+  server.registerTool(
+    "mesh_list_devices",
+    {
+      title: "List devices",
+      description: "List devices with id, name, group, online state (agent connected), OS and logged-in user. Optional MeshCentral filter such as 'omen', 'g:PCs', 'os:windows', 'tag:prod'.",
+      inputSchema: {
+        filter: z.string().optional().describe("MeshCentral filter string"),
+        group: z.string().optional().describe("Device group name"),
+        online_only: z.boolean().optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    wrap(async ({ filter, group, online_only }: { filter?: string; group?: string; online_only?: boolean }) => {
+      const extra: string[] = [];
+      if (filter) extra.push("--filter", filter);
+      if (group) extra.push("--group", group);
+      let devs = await listDevices(exec, extra);
+      if (online_only) devs = devs.filter((d) => d.online);
+      return json(devs.map(({ platform, ...d }) => ({ ...d, platform })));
+    }),
+  );
+
+  server.registerTool(
+    "mesh_device_info",
+    {
+      title: "Device details",
+      description: "Detailed information about one device (accepts a name or node id).",
+      inputSchema: { device: z.string().describe("Device name or node id") },
+      annotations: { readOnlyHint: true },
+    },
+    wrap(async ({ device }: { device: string }) => {
+      const dev = await resolveDevice(exec, device);
+      const r = await exec(["DeviceInfo", "--id", dev.id, "--json"], 30_000);
+      return text(clip(r.stdout.trim() || r.stderr.trim()));
+    }),
+  );
+
+  server.registerTool(
+    "mesh_run_command",
+    {
+      title: "Run command on a device",
+      description: "Run a shell command through the MeshCentral agent and return its output. Needs MESH_MCP_ALLOW_COMMANDS=1. The agent usually runs as root/SYSTEM, so treat this as full control of the machine.",
+      inputSchema: {
+        device: z.string(),
+        command: z.string().min(1).max(4000),
+        powershell: z.boolean().optional().describe("Windows only: run in PowerShell"),
+        run_as_user: z.boolean().optional().describe("Try to run as the logged-in user"),
+        timeout_seconds: z.number().int().min(1).max(300).optional(),
+      },
+      annotations: { destructiveHint: true, openWorldHint: true },
+    },
+    wrap(async (a: { device: string; command: string; powershell?: boolean; run_as_user?: boolean; timeout_seconds?: number }) => {
+      const dev = await guard(a.device, policy.allowCommands, "MESH_MCP_ALLOW_COMMANDS", "Running commands");
+      audit("mesh_run_command", dev, { command: a.command });
+      const args = ["RunCommand", "--id", dev.id, "--run", a.command, "--reply"];
+      if (a.powershell) args.push("--powershell");
+      if (a.run_as_user) args.push("--runasuser");
+      const r = await exec(args, (a.timeout_seconds ?? 60) * 1000);
+      if (r.timedOut) return text(`Timed out after ${a.timeout_seconds ?? 60}s. The command may still be running on ${dev.name}.`, true);
+      return text(clip(r.stdout.trim() || r.stderr.trim() || "(no output)"));
+    }),
+  );
+
+  server.registerTool(
+    "mesh_graceful_reboot",
+    {
+      title: "Gracefully reboot a device",
+      description: "Schedule an OS-level graceful reboot (Windows: shutdown /r, Linux/macOS: shutdown -r) with a delay so logged-in users get a warning and apps can close. Needs MESH_MCP_ALLOW_POWER=1. Use mesh_cancel_reboot to abort during the delay.",
+      inputSchema: {
+        device: z.string(),
+        delay_seconds: z.number().int().min(0).max(3600).default(60),
+        message: z.string().max(200).default("Reboot requested via MeshCentral"),
+      },
+      annotations: { destructiveHint: true },
+    },
+    wrap(async (a: { device: string; delay_seconds: number; message: string }) => {
+      const dev = await guard(a.device, policy.allowPower, "MESH_MCP_ALLOW_POWER", "Rebooting");
+      if (dev.platform === "other") throw new Error(`Unknown OS "${dev.os}" for ${dev.name}; use mesh_run_command with the right command instead.`);
+      const { cmd } = rebootCommand(dev.platform, a.delay_seconds, a.message);
+      audit("mesh_graceful_reboot", dev, { cmd });
+      const r = await exec(["RunCommand", "--id", dev.id, "--run", cmd, "--reply"], 60_000);
+      return text(`Reboot of ${dev.name} scheduled in ${a.delay_seconds}s.\n${clip(r.stdout.trim() || r.stderr.trim())}`);
+    }),
+  );
+
+  server.registerTool(
+    "mesh_cancel_reboot",
+    {
+      title: "Cancel a scheduled reboot",
+      description: "Abort a pending shutdown/reboot started by mesh_graceful_reboot. Needs MESH_MCP_ALLOW_POWER=1.",
+      inputSchema: { device: z.string() },
+      annotations: { destructiveHint: false },
+    },
+    wrap(async ({ device }: { device: string }) => {
+      const dev = await guard(device, policy.allowPower, "MESH_MCP_ALLOW_POWER", "Cancelling a reboot");
+      audit("mesh_cancel_reboot", dev);
+      const r = await exec(["RunCommand", "--id", dev.id, "--run", cancelCommand(dev.platform), "--reply"], 60_000);
+      return text(clip(r.stdout.trim() || r.stderr.trim() || "Cancel request sent."));
+    }),
+  );
+
+  server.registerTool(
+    "mesh_power",
+    {
+      title: "Power action (agent-level)",
+      description: "Wake, sleep, hard reset or power off through MeshCentral's own power function (wake works on offline devices via a peer on the same LAN; reset/off are NOT graceful). Prefer mesh_graceful_reboot. Needs MESH_MCP_ALLOW_POWER=1.",
+      inputSchema: { device: z.string(), action: z.enum(["wake", "sleep", "reset", "off"]) },
+      annotations: { destructiveHint: true },
+    },
+    wrap(async ({ device, action }: { device: string; action: "wake" | "sleep" | "reset" | "off" }) => {
+      const dev = await guard(device, policy.allowPower, "MESH_MCP_ALLOW_POWER", "Power actions", action !== "wake");
+      audit("mesh_power", dev, { action });
+      const r = await exec(["DevicePower", `--${action}`, "--id", dev.id], 90_000);
+      return text(clip(r.stdout.trim() || r.stderr.trim() || `${action} sent to ${dev.name}.`));
+    }),
+  );
+
+  const notify = (kind: "DeviceMessage" | "DeviceToast", name: string, title: string, description: string) =>
+    server.registerTool(
+      name,
+      {
+        title,
+        description,
+        inputSchema: { device: z.string(), message: z.string().min(1).max(500), title: z.string().max(80).optional() },
+        annotations: { destructiveHint: false },
+      },
+      wrap(async (a: { device: string; message: string; title?: string }) => {
+        const dev = await guard(a.device, policy.allowNotify, "MESH_MCP_ALLOW_NOTIFY", "Showing messages");
+        audit(name, dev, { message: a.message });
+        const args = [kind, "--id", dev.id, "--msg", a.message];
+        if (a.title) args.push("--title", a.title);
+        const r = await exec(args, 30_000);
+        return text(clip(r.stdout.trim() || r.stderr.trim() || `Sent to ${dev.name}.`));
+      }),
+    );
+  notify("DeviceMessage", "mesh_device_message", "Message box on device", "Show a message box to whoever is logged in on the device. Needs MESH_MCP_ALLOW_NOTIFY=1.");
+  notify("DeviceToast", "mesh_device_toast", "Toast on device", "Show a toast notification on the device. Needs MESH_MCP_ALLOW_NOTIFY=1.");
+}
